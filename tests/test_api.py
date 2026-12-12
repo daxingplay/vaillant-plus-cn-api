@@ -827,3 +827,179 @@ async def test_api_get_device_list_without_data(
         assert await api.get_device_list() == []
 
     aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("payload", "expected_ids"),
+    [
+        ([{"id": 42, "type": "CH", "status": "Suspend"}], [42]),
+        ({"id": 42, "type": "CH", "status": "Active"}, [42]),
+        ({"records": [{"id": 42, "status": "Suspend"}]}, [42]),
+        ({"list": [{"id": 42, "status": "Suspend"}, {"no_id": True}]}, [42]),
+        ({"records": []}, []),
+        ([], []),
+        (None, []),
+    ],
+)
+async def test_api_get_job_list(
+    aresponses: ResponsesMockServer, payload, expected_ids
+) -> None:
+    """Test reading cloud schedule jobs from /app/job/list."""
+    captured = {}
+
+    async def handler(request):
+        captured["json"] = await request.json()
+        return aresponses.Response(
+            text=json.dumps({"code": 200, "data": payload}),
+            content_type="application/json",
+            status=200,
+        )
+
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/job/list",
+        "post",
+        handler,
+    )
+
+    async with aiohttp.ClientSession() as session:
+        api = VaillantApiClient(session=session)
+        jobs = await api.get_job_list("206ef1dfc6ec")
+
+    assert [job["id"] for job in jobs] == expected_ids
+    assert captured["json"]["data"] == {"type": "CH", "mac": "206ef1dfc6ec"}
+    assert captured["json"]["version"] == "1.0"
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_api_update_job_status(aresponses: ResponsesMockServer) -> None:
+    """Test activating a cloud schedule job via /app/job/updateStatus."""
+    captured = {}
+
+    async def handler(request):
+        captured["json"] = await request.json()
+        return aresponses.Response(
+            text=json.dumps({"code": 200, "data": None, "msg": "ok"}),
+            content_type="application/json",
+            status=200,
+        )
+
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/job/updateStatus",
+        "post",
+        handler,
+    )
+
+    async with aiohttp.ClientSession() as session:
+        api = VaillantApiClient(session=session)
+        await api.update_job_status(12345, status="Active", execute=True)
+
+    assert captured["json"]["data"] == {
+        "id": 12345,
+        "status": "Active",
+        "execute": True,
+    }
+    assert captured["json"]["version"] == "1.0"
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_api_update_job(aresponses: ResponsesMockServer) -> None:
+    """Test saving a cloud schedule job via /app/job/update."""
+    captured = {}
+    job_payload = {
+        "id": 12345,
+        "mac": "206ef1dfc6ec",
+        "productKey": "dab9eda3bec64b9b8a76508b2f5a3e3a",
+        "type": "CH",
+        "status": "Active",
+        "outOfTimingValue": 50,
+        "timing": [],
+    }
+
+    async def handler(request):
+        captured["json"] = await request.json()
+        return aresponses.Response(
+            text=json.dumps({"code": 200, "data": None}),
+            content_type="application/json",
+            status=200,
+        )
+
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/job/update",
+        "post",
+        handler,
+    )
+
+    async with aiohttp.ClientSession() as session:
+        api = VaillantApiClient(session=session)
+        await api.update_job(job_payload)
+
+    assert captured["json"]["data"] == job_payload
+    assert captured["json"]["version"] == "1.0"
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_api_get_next_job_execute_time(
+    aresponses: ResponsesMockServer,
+) -> None:
+    """Test querying the next schedule run via /app/job/getNextExecuteTime."""
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/job/getNextExecuteTime/206ef1dfc6ec",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"code": 200, "data": "2026-12-12 06:00:00"}),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+
+    async with aiohttp.ClientSession() as session:
+        api = VaillantApiClient(session=session)
+        result = await api.get_next_job_execute_time("206ef1dfc6ec")
+
+    assert result == "2026-12-12 06:00:00"
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_api_job_errors(aresponses: ResponsesMockServer) -> None:
+    """Non-200 response codes raise RequestError and 424 raises InvalidAuthError."""
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/job/list",
+        "post",
+        aresponses.Response(
+            text=json.dumps({"code": 500, "msg": "bad request"}),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/job/updateStatus",
+        "post",
+        aresponses.Response(
+            text=json.dumps({"code": 9006, "msg": "token 过期"}),
+            content_type="application/json",
+            status=424,
+        ),
+    )
+
+    async with aiohttp.ClientSession() as session:
+        api = VaillantApiClient(session=session)
+
+        with pytest.raises(RequestError, match="bad request"):
+            await api.get_job_list("206ef1dfc6ec")
+
+        with pytest.raises(InvalidAuthError):
+            await api.update_job_status(12345)
+
+    aresponses.assert_plan_strictly_followed()
+
