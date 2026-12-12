@@ -13,6 +13,8 @@ from .const import (
     APP_KEY,
     APP_AUTH,
     DEFAULT_USER_AGENT,
+    JOB_STATUS_ACTIVE,
+    JOB_TYPE_CH,
 )
 from .errors import RequestError, InvalidAuthError, InvalidCredentialsError
 from .model import Token, Device
@@ -228,4 +230,88 @@ class VaillantApiClient:
         )
         if resp.get("code") != 200:
             raise RequestError
-        
+
+    @staticmethod
+    def _check_response(resp: Any, default_message: str) -> dict[str, Any]:
+        """Validate the standard vicapi response envelope."""
+        if not isinstance(resp, dict) or resp.get("code") != 200:
+            message = resp.get("msg") if isinstance(resp, dict) else resp
+            raise RequestError(message or default_message)
+        return resp
+
+    async def get_job_list(
+        self, mac: str, job_type: str = JOB_TYPE_CH
+    ) -> list[dict[str, Any]]:
+        """Return the cloud schedule jobs configured for a device."""
+        resp = await self._request(
+            "post",
+            "app/job/list",
+            json={
+                "appKey": self._application_key,
+                "data": {"type": job_type, "mac": mac},
+                "version": "1.0",
+            },
+        )
+        data = self._check_response(resp, "Failed to get job list").get("data")
+
+        # Read defensively: a list of jobs, a paged dict, or a single job.
+        if isinstance(data, dict):
+            for key in ("records", "list"):
+                if isinstance(data.get(key), list):
+                    data = data[key]
+                    break
+            else:
+                data = [data]
+        if not isinstance(data, list):
+            return []
+
+        return [
+            job
+            for job in data
+            if isinstance(job, dict) and job.get("id") is not None
+        ]
+
+    async def update_job_status(
+        self,
+        job_id: int | str,
+        status: str = JOB_STATUS_ACTIVE,
+        execute: bool = True,
+    ) -> None:
+        """Change a cloud schedule job's status (Active / Suspend)."""
+        resp = await self._request(
+            "post",
+            "app/job/updateStatus",
+            json={
+                "appKey": self._application_key,
+                "data": {
+                    "id": job_id,
+                    "status": status,
+                    "execute": execute,
+                },
+                "version": "1.0",
+            },
+        )
+        self._check_response(resp, "Failed to update job status")
+
+    async def update_job(self, job: dict[str, Any]) -> None:
+        """Save a cloud schedule job without pushing it to the device."""
+        resp = await self._request(
+            "post",
+            "app/job/update",
+            json={
+                "appKey": self._application_key,
+                "data": job,
+                "version": "1.0",
+            },
+        )
+        self._check_response(resp, "Failed to update job")
+
+    async def get_next_job_execute_time(self, mac: str) -> Any:
+        """Return the next scheduled execution time for a device."""
+        resp = await self._request(
+            "get",
+            f"app/job/getNextExecuteTime/{mac}?appKey={self._application_key}&version=1.0",
+        )
+        return self._check_response(
+            resp, "Failed to get next job execute time"
+        ).get("data")
