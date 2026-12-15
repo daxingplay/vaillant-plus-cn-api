@@ -806,3 +806,134 @@ async def test_websocket_client_stopped_with_invaild_token_exception(websocket_s
         with pytest.raises(InvalidAuthError):
             await client.listen()
             assert "Unexpected response received" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_websocket_watchdog_cancelled_on_server_disconnect(
+    websocket_server: FakeWebsocketServer,
+) -> None:
+    """Server closing the websocket cancels the watchdog and clears _ws_client."""
+    async with aiohttp.ClientSession() as session:
+        client = get_client(websocket_server, session, heartbeat_interval=1)
+
+        async def message_handler(data: dict[str, Any], ws: web.WebSocketResponse):
+            if data.get("type") == "msg":
+                await ws.close()
+
+        websocket_server.add_handler(message_handler)
+
+        await client.connect()
+
+        assert client._ws_client is None
+        assert client._watchdog._timer_task is None
+        assert client._watchdog._expire_task is None
+
+
+@pytest.mark.asyncio
+async def test_websocket_ping_skips_closed_ws(
+    websocket_server: FakeWebsocketServer, caplog
+) -> None:
+    """ping() does not attempt to write when the websocket is already closed."""
+    async with aiohttp.ClientSession() as session:
+        client = get_client(websocket_server, session)
+        ws_mock = MagicMock()
+        ws_mock.closed = True
+        ws_mock.send_json = AsyncMock()
+        client._ws_client = ws_mock
+
+        caplog.set_level(logging.DEBUG)
+        caplog.clear()
+        await client.ping()
+
+        ws_mock.send_json.assert_not_awaited()
+        assert "Skipping ping on closed websocket" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_websocket_ping_handles_closing_transport_error(
+    websocket_server: FakeWebsocketServer, caplog
+) -> None:
+    """ping() catches ClientConnectionResetError on a closing transport."""
+    async with aiohttp.ClientSession() as session:
+        client = get_client(websocket_server, session)
+        ws_mock = MagicMock()
+        ws_mock.closed = False
+        err_cls = getattr(
+            aiohttp, "ClientConnectionResetError", aiohttp.ClientConnectionError
+        )
+        ws_mock.send_json = AsyncMock(
+            side_effect=err_cls("Cannot write to closing transport")
+        )
+        client._ws_client = ws_mock
+
+        caplog.set_level(logging.DEBUG)
+        caplog.clear()
+        await client.ping()
+
+        assert "Failed to send ping on closing websocket" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_websocket_watchdog_cancels_in_flight_expire_task(
+    websocket_server: FakeWebsocketServer,
+) -> None:
+    """WebsocketWatchdog.cancel() cancels a running expiry task."""
+    async with aiohttp.ClientSession() as session:
+        client = get_client(websocket_server, session)
+        started = asyncio.Event()
+
+        async def slow_action() -> None:
+            started.set()
+            await asyncio.sleep(10)
+
+        client._watchdog._action = slow_action
+        client._watchdog._schedule_expire()
+        task = client._watchdog._expire_task
+        assert task is not None
+        await started.wait()
+
+        client._watchdog.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert client._watchdog._expire_task is None
+
+
+@pytest.mark.asyncio
+async def test_websocket_debug_logs_redact_sensitive_fields(
+    websocket_server: FakeWebsocketServer, caplog
+) -> None:
+    """Debug logs redact did, mac, and sensitive gateway attributes."""
+    async with aiohttp.ClientSession() as session:
+        client = get_client(websocket_server, session)
+
+        async def message_handler(data: dict[str, Any], ws: web.WebSocketResponse):
+            if data.get("type") == "msg":
+                await ws.send_json(
+                    {
+                        "type": "2",
+                        "did": "1",
+                        "mac": "abcd123456",
+                        "data": {
+                            "DHW_setpoint": 50,
+                            "WiFi_SSID": "MySecretHomeWifi",
+                            "WiFi_IP": "192.168.1.99",
+                            "gateway_sn": "GW-SECRET-SN-999",
+                        },
+                    }
+                )
+                await asyncio.sleep(0.1)
+                await client.close()
+                await ws.close()
+
+        websocket_server.add_handler(message_handler)
+
+        caplog.set_level(logging.DEBUG)
+        caplog.clear()
+        await client.listen()
+
+        assert "abcd123456" not in caplog.text
+        assert "MySecretHomeWifi" not in caplog.text
+        assert "192.168.1.99" not in caplog.text
+        assert "GW-SECRET-SN-999" not in caplog.text
+        assert "**REDACTED**" in caplog.text
+        assert "'DHW_setpoint': 50" in caplog.text

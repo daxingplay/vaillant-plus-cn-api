@@ -18,6 +18,7 @@ from .const import (
 )
 from .errors import RequestError, InvalidAuthError, InvalidCredentialsError
 from .model import Token, Device
+from .redact import redact_data, redact_text, redact_url
 
 DEFAULT_LIMIT = 288
 DEFAULT_TIMEOUT = 20
@@ -87,20 +88,37 @@ class VaillantApiClient:
         else:
             session = self._new_session()
 
-        self._logger.debug("Request with args:", kwargs)
+        safe_url = redact_url(url)
+        if "json" in kwargs:
+            self._logger.debug(
+                "Request %s %s with payload: %s",
+                method.upper(),
+                safe_url,
+                redact_data(kwargs["json"]),
+            )
+        else:
+            self._logger.debug("Request %s %s", method.upper(), safe_url)
 
         try:
             async with session.request(method, f"{API_HOST}/{url}", **kwargs) as resp:
                 data = {}
                 if 399 < resp.status and 500 > resp.status:
                     # Example error: Invalid auth. Status: 424. Content: {"code":9006,"msg":"token 过期","data":"Invalid token: xxxx"}
-                    self._logger.warning("Invalid auth. Status: %s. Content: %s", resp.status, await resp.text())
+                    self._logger.warning(
+                        "Invalid auth. Status: %s. Content: %s",
+                        resp.status,
+                        redact_text(await resp.text()),
+                    )
                     raise InvalidAuthError
                 
                 if 200 == resp.status:
                     data = await resp.json(content_type=None)
                 else:
-                    self._logger.error("Request Error. Status: %s. Content: %s", resp.status, await resp.text())
+                    self._logger.error(
+                        "Request Error. Status: %s. Content: %s",
+                        resp.status,
+                        redact_text(await resp.text()),
+                    )
                     resp.raise_for_status()
         except ClientError as err:
             raise RequestError(f"Error requesting data from {url}: {err}") from err
@@ -108,7 +126,7 @@ class VaillantApiClient:
             if not use_running_session:
                 await session.close()
 
-        self._logger.debug("Received data for %s: %s", url, data)
+        self._logger.debug("Received data for %s: %s", safe_url, redact_data(data))
 
         return cast(dict[str, Any], data)
 
@@ -189,7 +207,7 @@ class VaillantApiClient:
         model_info = d.get("modelInfo") or {}
         if not model_info:
             self._logger.debug(
-                "Device %s has no model information: %s", d.get("did"), d
+                "Device has no model information: %s", redact_data(d)
             )
 
         return Device(
