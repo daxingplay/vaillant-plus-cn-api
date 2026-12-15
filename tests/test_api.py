@@ -1003,3 +1003,202 @@ async def test_api_job_errors(aresponses: ResponsesMockServer) -> None:
 
     aresponses.assert_plan_strictly_followed()
 
+
+@pytest.mark.asyncio
+async def test_api_debug_logs_redact_sensitive_data(
+    aresponses: ResponsesMockServer, caplog
+) -> None:
+    """Debug and warning logs redact tokens, credentials, home names, and device IDs."""
+    import logging
+
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/auth/oauth/token",
+        "post",
+        aresponses.Response(
+            text=json.dumps(
+                {
+                    "access_token": "secret-access-token",
+                    "refresh_token": "secret-refresh-token",
+                    "giz_token": "secret-giz-token",
+                    "giz_refresh_token": "secret-giz-refresh",
+                    "giz_uid": "secret-giz-uid",
+                    "user_id": "secret-user-id",
+                    "username": "secret-phone-number",
+                    "code": 200,
+                }
+            ),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/device/getBindList",
+        "get",
+        aresponses.Response(
+            text=json.dumps(
+                {
+                    "code": 200,
+                    "data": [
+                        {
+                            "id": 1,
+                            "name": "MyPrivateHome",
+                            "location": "Secret City District",
+                            "locationId": "101210411",
+                            "allBindList": [
+                                {
+                                    "did": "secret-did-xyz",
+                                    "mac": "aabbccddeeff",
+                                    "sno": "secret-sno-123",
+                                    "serialNumber": "SECRET-SERIAL-001",
+                                    "deviceSn": "SECRET-DEV-SN-002",
+                                    "homeName": "MyPrivateHome",
+                                    "devAlias": "MasterBedroom",
+                                    "roomName": "Kitchen",
+                                    "productName": "vSMART pro",
+                                    "verboseName": "威能温控器",
+                                    "modelInfo": {
+                                        "model": "turboMAX",
+                                        "aliasName": "两用炉",
+                                    },
+                                    "isOnline": 1,
+                                }
+                            ],
+                            "shareBindList": [],
+                        }
+                    ],
+                }
+            ),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/device/control/secret-did-xyz",
+        "post",
+        aresponses.Response(
+            text=json.dumps({"code": 200, "data": None}),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/job/getNextExecuteTime/aabbccddeeff",
+        "get",
+        aresponses.Response(
+            text=json.dumps(
+                {
+                    "code": 9006,
+                    "msg": "token 过期",
+                    "data": "Invalid token: secret-access-token",
+                }
+            ),
+            content_type="application/json",
+            status=424,
+        ),
+    )
+
+    caplog.set_level(logging.DEBUG, logger="vaillant_plus_cn_api")
+    caplog.clear()
+
+    async with aiohttp.ClientSession() as session:
+        api = VaillantApiClient(session=session)
+        await api.login("secret-phone-number", "super-secret-password")
+        await api.get_device_list()
+        await api.control_device("secret-did-xyz", {"DHW_setpoint": 50})
+        with pytest.raises(InvalidAuthError):
+            await api.get_next_job_execute_time("aabbccddeeff")
+
+    aresponses.assert_plan_strictly_followed()
+
+    api_logs = "\n".join(
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "vaillant_plus_cn_api"
+    )
+
+    for secret in (
+        "secret-access-token",
+        "secret-refresh-token",
+        "secret-giz-token",
+        "secret-giz-refresh",
+        "secret-giz-uid",
+        "secret-user-id",
+        "secret-phone-number",
+        "super-secret-password",
+        "MyPrivateHome",
+        "Secret City District",
+        "101210411",
+        "secret-did-xyz",
+        "aabbccddeeff",
+        "secret-sno-123",
+        "SECRET-SERIAL-001",
+        "SECRET-DEV-SN-002",
+        "MasterBedroom",
+        "Kitchen",
+    ):
+        assert secret not in api_logs, f"Leaked secret in logs: {secret}"
+
+    assert "**REDACTED**" in api_logs
+    assert "turboMAX" in api_logs
+    assert "'DHW_setpoint': 50" in api_logs
+
+
+@pytest.mark.asyncio
+async def test_api_full_log_option_disables_redaction(
+    aresponses: ResponsesMockServer, caplog, monkeypatch
+) -> None:
+    """Passing redact_logs=False or setting VAILLANT_PLUS_FULL_LOG=1 logs full payloads."""
+    import logging
+
+    for _ in range(2):
+        aresponses.add(
+            API_HOST.removeprefix("https://"),
+            "/app/device/control/secret-did-xyz",
+            "post",
+            aresponses.Response(
+                text=json.dumps({"code": 200, "data": {"did": "secret-did-xyz"}}),
+                content_type="application/json",
+                status=200,
+            ),
+        )
+
+    caplog.set_level(logging.DEBUG, logger="vaillant_plus_cn_api")
+
+    # 1. Explicit redact_logs=False
+    caplog.clear()
+    async with aiohttp.ClientSession() as session:
+        api = VaillantApiClient(session=session, redact_logs=False)
+        await api.control_device("secret-did-xyz", {"DHW_setpoint": 50})
+
+    api_logs = "\n".join(
+        r.getMessage() for r in caplog.records if r.name == "vaillant_plus_cn_api"
+    )
+    assert "secret-did-xyz" in api_logs
+    assert "**REDACTED**" not in api_logs
+
+    # 2. Environment variable VAILLANT_PLUS_FULL_LOG=1
+    monkeypatch.setenv("VAILLANT_PLUS_FULL_LOG", "1")
+    caplog.clear()
+    async with aiohttp.ClientSession() as session:
+        api_env = VaillantApiClient(session=session)
+        assert api_env._redact_logs is False
+        await api_env.control_device("secret-did-xyz", {"DHW_setpoint": 50})
+
+        # Explicit redact_logs=True still overrides the environment variable
+        api_forced = VaillantApiClient(session=session, redact_logs=True)
+        assert api_forced._redact_logs is True
+
+    api_logs = "\n".join(
+        r.getMessage() for r in caplog.records if r.name == "vaillant_plus_cn_api"
+    )
+    assert "secret-did-xyz" in api_logs
+    assert "**REDACTED**" not in api_logs
+
+    aresponses.assert_plan_strictly_followed()
+
+
+

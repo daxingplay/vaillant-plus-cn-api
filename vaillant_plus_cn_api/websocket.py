@@ -11,6 +11,7 @@ import aiohttp
 from .const import API_HOST, APP_KEY, LOGGER, STATE_CONNECTING, STATE_STOPPED, STATE_CONNECTED, STATE_SUBSCRIBED, STATE_DISCONNECTED, EVT_DEVICE_ATTR_UPDATE
 from .errors import InvalidTokenError, InvalidAuthError, WebsocketServerClosedConnectionError
 from .model import Token, Device
+from .redact import redact_data, should_redact_logs
 
 DEFAULT_WATCHDOG_TIMEOUT = 15
 
@@ -37,18 +38,27 @@ class WebsocketWatchdog:
         self._loop = asyncio.get_event_loop()
         self._timeout = timeout_seconds
         self._timer_task: asyncio.TimerHandle | None = None
+        self._expire_task: asyncio.Task[Any] | None = None
 
     def cancel(self) -> None:
         """Cancel the watchdog."""
         if self._timer_task:
             self._timer_task.cancel()
             self._timer_task = None
+        if self._expire_task and not self._expire_task.done():
+            self._expire_task.cancel()
+        self._expire_task = None
 
     async def on_expire(self) -> None:
         """Log and act when the watchdog expires."""
         self._logger.debug("Watchdog expired – calling %s",
                           self._action.__name__)
         await self._action()
+
+    def _schedule_expire(self) -> None:
+        """Spawn the expiry action once the timer fires."""
+        self._timer_task = None
+        self._expire_task = asyncio.create_task(self.on_expire())
 
     async def trigger(self) -> None:
         """Trigger the watchdog."""
@@ -59,7 +69,7 @@ class WebsocketWatchdog:
             self._timer_task.cancel()
 
         self._timer_task = self._loop.call_later(
-            self._timeout, lambda: asyncio.create_task(self.on_expire())
+            self._timeout, self._schedule_expire
         )
 
 
@@ -80,6 +90,7 @@ class VaillantWebsocketClient:  # pylint: disable=too-many-instance-attributes
         verify_ssl: bool = True,
         max_retry_attemps: int | None = None,
         heartbeat_interval: int = DEFAULT_WATCHDOG_TIMEOUT,
+        redact_logs: bool | None = None,
     ) -> None:
         """Initialize.
 
@@ -87,6 +98,8 @@ class VaillantWebsocketClient:  # pylint: disable=too-many-instance-attributes
             application_key: Application key.
             api_version: The version of the API to query.
             logger: The logger to use.
+            redact_logs: Redact sensitive fields in logs (default True unless
+                VAILLANT_PLUS_FULL_LOG is set). Set False for full unredacted logs.
         """
 
         self._session: aiohttp.ClientSession = session or aiohttp.ClientSession()
@@ -100,6 +113,7 @@ class VaillantWebsocketClient:  # pylint: disable=too-many-instance-attributes
         self._on_subscribe_handler: Callable[[dict[str, Any]], None] | None = None
         self._on_update_handler: Callable[..., None] | None = None
         self._logger = logger
+        self._redact_logs: bool = should_redact_logs(redact_logs)
         self._max_retry_attemps = max_retry_attemps
         self._state = None
         self._failed_attempts = 0
@@ -135,51 +149,69 @@ class VaillantWebsocketClient:  # pylint: disable=too-many-instance-attributes
                 },
             ) as ws_client:
                 self._ws_client = ws_client
+                try:
+                    await ws_client.send_json({
+                        "type": "msg",
+                        "productKey": self._device.product_key,
+                        "mac": self._device.mac,
+                        "did": self._device.id,
+                    })
 
-                await ws_client.send_json({
-                    "type": "msg",
-                    "productKey": self._device.product_key,
-                    "mac": self._device.mac,
-                    "did": self._device.id,
-                })
+                    self._state = STATE_CONNECTED
 
-                self._state = STATE_CONNECTED
+                    await self._watchdog.trigger()
 
-                await self._watchdog.trigger()
+                    async for message in ws_client:
+                        if self.state == STATE_STOPPED:
+                            break
 
-                async for message in ws_client:
-                    if self.state == STATE_STOPPED:
-                        break
+                        if message.type == aiohttp.WSMsgType.TEXT:
+                            msg: dict = message.json()
+                            msg_type = msg.get("type", "")
+                            data = msg.get("data", {})
 
-                    if message.type == aiohttp.WSMsgType.TEXT:
-                        msg: dict = message.json()
-                        msg_type = msg.get("type", "")
-                        data = msg.get("data", {})
+                            self._logger.debug(
+                                "Recv: %s",
+                                redact_data(msg) if self._redact_logs else msg,
+                            )
 
-                        self._logger.debug("Recv: %s", message)
+                            if msg_type == "2":
+                                device_id = msg.get("did")
+                                if device_id == self._device.id:
+                                    if self._redact_logs:
+                                        self._logger.debug(
+                                            "Recv attrs for device => %s",
+                                            redact_data(data),
+                                        )
+                                    else:
+                                        self._logger.debug(
+                                            "Recv attrs for device %s => %s",
+                                            device_id,
+                                            data,
+                                        )
 
-                        if msg_type == "2":
-                            device_id = msg.get("did")
-                            if device_id == self._device.id:
-                                self._logger.debug(
-                                    "Recv atrrs for device %s => %s", device_id, data)
-
-                                if self.state != STATE_SUBSCRIBED:
-                                    if self._async_on_subscribe_handler is not None:
-                                        await self._async_on_subscribe_handler(data)
-                                    elif self._on_subscribe_handler is not None:
-                                        self._on_subscribe_handler(data)
-                                self._state = STATE_SUBSCRIBED
-                                
-                                if self._async_on_update_handler is not None:
-                                    await self._async_on_update_handler(EVT_DEVICE_ATTR_UPDATE, { "data": data })
-                                elif self._on_update_handler is not None:
-                                    self._on_update_handler(EVT_DEVICE_ATTR_UPDATE, { "data": data })
-                        elif msg_type == "pong":
-                            self._logger.debug("Recieved pong")
-                            await self._watchdog.trigger()
-                        else:
-                            self._logger.info("Unhandled msg: %s", msg)
+                                    if self.state != STATE_SUBSCRIBED:
+                                        if self._async_on_subscribe_handler is not None:
+                                            await self._async_on_subscribe_handler(data)
+                                        elif self._on_subscribe_handler is not None:
+                                            self._on_subscribe_handler(data)
+                                    self._state = STATE_SUBSCRIBED
+                                    
+                                    if self._async_on_update_handler is not None:
+                                        await self._async_on_update_handler(EVT_DEVICE_ATTR_UPDATE, { "data": data })
+                                    elif self._on_update_handler is not None:
+                                        self._on_update_handler(EVT_DEVICE_ATTR_UPDATE, { "data": data })
+                            elif msg_type == "pong":
+                                self._logger.debug("Recieved pong")
+                                await self._watchdog.trigger()
+                            else:
+                                self._logger.info(
+                                    "Unhandled msg: %s",
+                                    redact_data(msg) if self._redact_logs else msg,
+                                )
+                finally:
+                    self._watchdog.cancel()
+                    self._ws_client = None
 
         except InvalidTokenError as error:
             self._state = STATE_STOPPED
@@ -227,12 +259,20 @@ class VaillantWebsocketClient:  # pylint: disable=too-many-instance-attributes
 
     async def ping(self) -> None:
         """Send ping to server."""
-        if self._ws_client is not None:
+        if self._ws_client is None:
+            self._logger.error("Cannot send ping")
+            return
+        if self._ws_client.closed:
+            self._logger.debug("Skipping ping on closed websocket")
+            self._watchdog.cancel()
+            return
+        try:
             await self._ws_client.send_json({
                 "type": "ping"
             })
-        else:
-            self._logger.error("Cannot send ping")
+        except (aiohttp.ClientConnectionError, ConnectionResetError) as error:
+            self._logger.debug("Failed to send ping on closing websocket: %s", error)
+            self._watchdog.cancel()
 
     def async_on_subscribe(self, handler: Callable[[dict[str, Any]], Awaitable[None]]) -> None:
         self._async_on_subscribe_handler = handler
