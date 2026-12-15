@@ -937,3 +937,40 @@ async def test_websocket_debug_logs_redact_sensitive_fields(
         assert "GW-SECRET-SN-999" not in caplog.text
         assert "**REDACTED**" in caplog.text
         assert "'DHW_setpoint': 50" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_websocket_full_log_option_disables_redaction(
+    websocket_server: FakeWebsocketServer, caplog
+) -> None:
+    """Passing redact_logs=False emits full unredacted websocket messages."""
+    async with aiohttp.ClientSession() as session:
+        client = get_client(websocket_server, session, redact_logs=False)
+
+        async def message_handler(data: dict[str, Any], ws: web.WebSocketResponse):
+            if data.get("type") == "msg":
+                await ws.send_json(
+                    {
+                        "type": "2",
+                        "did": "1",
+                        "mac": "abcd123456",
+                        "data": {
+                            "DHW_setpoint": 50,
+                            "WiFi_SSID": "MySecretHomeWifi",
+                        },
+                    }
+                )
+                await asyncio.sleep(0.1)
+                await client.close()
+                await ws.close()
+
+        websocket_server.add_handler(message_handler)
+
+        caplog.set_level(logging.DEBUG)
+        caplog.clear()
+        await client.listen()
+
+        assert "abcd123456" in caplog.text
+        assert "MySecretHomeWifi" in caplog.text
+        assert "**REDACTED**" not in caplog.text
+

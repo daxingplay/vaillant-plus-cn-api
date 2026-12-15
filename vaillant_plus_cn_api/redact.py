@@ -1,10 +1,12 @@
 """Helpers to redact sensitive data before writing to debug logs."""
 from __future__ import annotations
 
+import os
 import re
 from typing import Any
 
 REDACTED = "**REDACTED**"
+FULL_LOG_ENV_VAR = "VAILLANT_PLUS_FULL_LOG"
 
 # Keys carrying credentials, tokens, home/location names, or device identifiers.
 # Kept aligned with home-assistant-vaillant-plus diagnostics redaction so debug
@@ -75,3 +77,19 @@ def redact_url(url: str) -> str:
 def redact_text(text: str) -> str:
     """Redact bearer tokens echoed back in raw error response bodies."""
     return _INVALID_TOKEN_RE.sub(rf"\1{REDACTED}", text)
+
+
+def should_redact_logs(redact_logs: bool | None = None) -> bool:
+    """Return whether logs should be redacted.
+
+    An explicit ``redact_logs`` value takes precedence; otherwise redaction is
+    enabled unless ``VAILLANT_PLUS_FULL_LOG`` is set to a truthy value.
+    """
+    if redact_logs is not None:
+        return redact_logs
+    return os.getenv(FULL_LOG_ENV_VAR, "").strip().lower() not in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )

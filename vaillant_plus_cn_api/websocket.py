@@ -11,7 +11,7 @@ import aiohttp
 from .const import API_HOST, APP_KEY, LOGGER, STATE_CONNECTING, STATE_STOPPED, STATE_CONNECTED, STATE_SUBSCRIBED, STATE_DISCONNECTED, EVT_DEVICE_ATTR_UPDATE
 from .errors import InvalidTokenError, InvalidAuthError, WebsocketServerClosedConnectionError
 from .model import Token, Device
-from .redact import redact_data
+from .redact import redact_data, should_redact_logs
 
 DEFAULT_WATCHDOG_TIMEOUT = 15
 
@@ -90,6 +90,7 @@ class VaillantWebsocketClient:  # pylint: disable=too-many-instance-attributes
         verify_ssl: bool = True,
         max_retry_attemps: int | None = None,
         heartbeat_interval: int = DEFAULT_WATCHDOG_TIMEOUT,
+        redact_logs: bool | None = None,
     ) -> None:
         """Initialize.
 
@@ -97,6 +98,8 @@ class VaillantWebsocketClient:  # pylint: disable=too-many-instance-attributes
             application_key: Application key.
             api_version: The version of the API to query.
             logger: The logger to use.
+            redact_logs: Redact sensitive fields in logs (default True unless
+                VAILLANT_PLUS_FULL_LOG is set). Set False for full unredacted logs.
         """
 
         self._session: aiohttp.ClientSession = session or aiohttp.ClientSession()
@@ -110,6 +113,7 @@ class VaillantWebsocketClient:  # pylint: disable=too-many-instance-attributes
         self._on_subscribe_handler: Callable[[dict[str, Any]], None] | None = None
         self._on_update_handler: Callable[..., None] | None = None
         self._logger = logger
+        self._redact_logs: bool = should_redact_logs(redact_logs)
         self._max_retry_attemps = max_retry_attemps
         self._state = None
         self._failed_attempts = 0
@@ -166,15 +170,25 @@ class VaillantWebsocketClient:  # pylint: disable=too-many-instance-attributes
                             msg_type = msg.get("type", "")
                             data = msg.get("data", {})
 
-                            self._logger.debug("Recv: %s", redact_data(msg))
+                            self._logger.debug(
+                                "Recv: %s",
+                                redact_data(msg) if self._redact_logs else msg,
+                            )
 
                             if msg_type == "2":
                                 device_id = msg.get("did")
                                 if device_id == self._device.id:
-                                    self._logger.debug(
-                                        "Recv attrs for device => %s",
-                                        redact_data(data),
-                                    )
+                                    if self._redact_logs:
+                                        self._logger.debug(
+                                            "Recv attrs for device => %s",
+                                            redact_data(data),
+                                        )
+                                    else:
+                                        self._logger.debug(
+                                            "Recv attrs for device %s => %s",
+                                            device_id,
+                                            data,
+                                        )
 
                                     if self.state != STATE_SUBSCRIBED:
                                         if self._async_on_subscribe_handler is not None:
@@ -191,7 +205,10 @@ class VaillantWebsocketClient:  # pylint: disable=too-many-instance-attributes
                                 self._logger.debug("Recieved pong")
                                 await self._watchdog.trigger()
                             else:
-                                self._logger.info("Unhandled msg: %s", redact_data(msg))
+                                self._logger.info(
+                                    "Unhandled msg: %s",
+                                    redact_data(msg) if self._redact_logs else msg,
+                                )
                 finally:
                     self._watchdog.cancel()
                     self._ws_client = None

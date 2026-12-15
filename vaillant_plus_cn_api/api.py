@@ -18,7 +18,7 @@ from .const import (
 )
 from .errors import RequestError, InvalidAuthError, InvalidCredentialsError
 from .model import Token, Device
-from .redact import redact_data, redact_text, redact_url
+from .redact import redact_data, redact_text, redact_url, should_redact_logs
 
 DEFAULT_LIMIT = 288
 DEFAULT_TIMEOUT = 20
@@ -35,6 +35,7 @@ class VaillantApiClient:
         user_agent: str = DEFAULT_USER_AGENT,
         logger: logging.Logger = LOGGER,
         session: ClientSession | None = None,
+        redact_logs: bool | None = None,
     ) -> None:
         """Initialize.
 
@@ -43,12 +44,15 @@ class VaillantApiClient:
             app_auth: The username & password combination for authorization.
             logger: The logger to use.
             session: An optional aiohttp ClientSession.
+            redact_logs: Redact sensitive fields in logs (default True unless
+                VAILLANT_PLUS_FULL_LOG is set). Set False for full unredacted logs.
         """
         self._application_key: str = app_key
         self._application_auth: str = app_auth
         self._access_token: str = ""
         self._user_agent: str = user_agent
         self._logger = logger
+        self._redact_logs: bool = should_redact_logs(redact_logs)
         self._session: ClientSession = session or self._new_session()
 
     def _new_session(self) -> ClientSession:
@@ -88,36 +92,40 @@ class VaillantApiClient:
         else:
             session = self._new_session()
 
-        safe_url = redact_url(url)
-        if "json" in kwargs:
+        log_url = redact_url(url) if self._redact_logs else url
+        if not self._redact_logs:
+            self._logger.debug("Request %s %s with args: %s", method.upper(), log_url, kwargs)
+        elif "json" in kwargs:
             self._logger.debug(
                 "Request %s %s with payload: %s",
                 method.upper(),
-                safe_url,
+                log_url,
                 redact_data(kwargs["json"]),
             )
         else:
-            self._logger.debug("Request %s %s", method.upper(), safe_url)
+            self._logger.debug("Request %s %s", method.upper(), log_url)
 
         try:
             async with session.request(method, f"{API_HOST}/{url}", **kwargs) as resp:
                 data = {}
                 if 399 < resp.status and 500 > resp.status:
                     # Example error: Invalid auth. Status: 424. Content: {"code":9006,"msg":"token 过期","data":"Invalid token: xxxx"}
+                    content = await resp.text()
                     self._logger.warning(
                         "Invalid auth. Status: %s. Content: %s",
                         resp.status,
-                        redact_text(await resp.text()),
+                        redact_text(content) if self._redact_logs else content,
                     )
                     raise InvalidAuthError
                 
                 if 200 == resp.status:
                     data = await resp.json(content_type=None)
                 else:
+                    content = await resp.text()
                     self._logger.error(
                         "Request Error. Status: %s. Content: %s",
                         resp.status,
-                        redact_text(await resp.text()),
+                        redact_text(content) if self._redact_logs else content,
                     )
                     resp.raise_for_status()
         except ClientError as err:
@@ -126,7 +134,11 @@ class VaillantApiClient:
             if not use_running_session:
                 await session.close()
 
-        self._logger.debug("Received data for %s: %s", safe_url, redact_data(data))
+        self._logger.debug(
+            "Received data for %s: %s",
+            log_url,
+            redact_data(data) if self._redact_logs else data,
+        )
 
         return cast(dict[str, Any], data)
 
@@ -207,7 +219,8 @@ class VaillantApiClient:
         model_info = d.get("modelInfo") or {}
         if not model_info:
             self._logger.debug(
-                "Device has no model information: %s", redact_data(d)
+                "Device has no model information: %s",
+                redact_data(d) if self._redact_logs else d,
             )
 
         return Device(
