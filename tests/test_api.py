@@ -212,6 +212,7 @@ async def test_api_login(aresponses: ResponsesMockServer) -> None:
         assert token.uid == "1"
         assert token.username == TEST_USERNAME
         assert token.password == TEST_PASSWORD
+        assert token.refresh_token == "r_t1"
 
     aresponses.assert_plan_strictly_followed()
 
@@ -706,6 +707,7 @@ async def test_api_request_with_auth_header(aresponses: ResponsesMockServer) -> 
         assert token.uid == "1"
         assert token.username == TEST_USERNAME
         assert token.password == TEST_PASSWORD
+        assert token.refresh_token == "r_t1"
         await api.control_device("1", {
             "Test": 0
         })
@@ -1199,6 +1201,285 @@ async def test_api_full_log_option_disables_redaction(
     assert "**REDACTED**" not in api_logs
 
     aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_api_refresh_token_success(aresponses: ResponsesMockServer) -> None:
+    """Refreshing a token posts grant_type=refresh_token with Basic auth."""
+    from vaillant_plus_cn_api import Token
+    from vaillant_plus_cn_api.const import APP_AUTH
+
+    captured = {}
+
+    async def handler(request):
+        captured["query"] = dict(request.query)
+        captured["auth"] = request.headers.get("Authorization")
+        captured["body"] = await request.text()
+        return aresponses.Response(
+            text=json.dumps({
+                "code": 200,
+                "access_token": "new-at",
+                "refresh_token": "new-rt",
+                "user_id": "uid-2",
+                "username": TEST_USERNAME,
+            }),
+            content_type="application/json",
+            status=200,
+        )
+
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/auth/oauth/token",
+        "post",
+        handler,
+    )
+
+    old_token = Token(
+        app_id="app1",
+        username=TEST_USERNAME,
+        password=TEST_PASSWORD,
+        access_token="old-at",
+        uid="uid-1",
+        refresh_token="old-rt",
+    )
+
+    async with aiohttp.ClientSession() as session:
+        api = VaillantApiClient(session=session)
+        new_token = await api.refresh_token(old_token)
+
+    assert captured["query"] == {"grant_type": "refresh_token"}
+    assert captured["auth"] == f"Basic {APP_AUTH}"
+    assert "old-rt" in captured["body"]
+    assert new_token.access_token == "new-at"
+    assert new_token.refresh_token == "new-rt"
+    assert new_token.uid == "uid-2"
+    assert new_token.username == TEST_USERNAME
+    assert new_token.password == TEST_PASSWORD
+    assert api._access_token == "new-at"
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_api_refresh_token_errors(aresponses: ResponsesMockServer) -> None:
+    """Missing, rejected, or non-200 refresh responses raise InvalidAuthError."""
+    from vaillant_plus_cn_api import Token
+
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/auth/oauth/token",
+        "post",
+        aresponses.Response(
+            text=json.dumps({"code": 500, "msg": "invalid refresh token"}),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/auth/oauth/token",
+        "post",
+        aresponses.Response(
+            text=json.dumps({"code": 9006, "msg": "token 过期"}),
+            content_type="application/json",
+            status=424,
+        ),
+    )
+
+    async with aiohttp.ClientSession() as session:
+        api = VaillantApiClient(session=session)
+
+        with pytest.raises(InvalidAuthError):
+            await api.refresh_token(Token(app_id="1", username="u", password="p"))
+
+        token = Token(
+            app_id="1",
+            username="u",
+            password="p",
+            access_token="at",
+            uid="uid",
+            refresh_token="rt",
+        )
+        with pytest.raises(InvalidAuthError):
+            await api.refresh_token(token)
+
+        with pytest.raises(InvalidAuthError):
+            await api.refresh_token(token)
+
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_api_get_device_list_parses_generation_and_capability(
+    aresponses: ResponsesMockServer,
+) -> None:
+    """getBindList populates Device.generation and Device.capability."""
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/device/getBindList",
+        "get",
+        aresponses.Response(
+            text=json.dumps({
+                "code": 200,
+                "data": [
+                    {
+                        "id": 1,
+                        "allBindList": [
+                            {
+                                "did": "d-ngb",
+                                "mac": "aa11bb22cc33",
+                                "productKey": "dab9eda3bec64b9b8a76508b2f5a3e3a",
+                                "productId": 81,
+                                "productName": "familyCONNECT",
+                                "verboseName": "WiFiGateway",
+                                "isOnline": 1,
+                                "isManger": 1,
+                                "groupId": 1,
+                                "sno": "sno1",
+                                "ctime": "2026-01-01 00:00:00",
+                                "generation": "ngb",
+                                "capability": ["soaping_mode", "zcw", None, "rapid_heating"],
+                                "modelInfo": {"model": "ecoTEC pro", "aliasName": "两用炉"},
+                            },
+                            {
+                                "did": "d-legacy",
+                                "mac": "aa11bb22cc44",
+                                "productKey": "ea61c58a699b4c03bd8ed959d52c5326",
+                                "productId": 75,
+                                "productName": "vSMART pro",
+                                "verboseName": "威能温控器",
+                                "isOnline": 1,
+                                "isManger": 1,
+                                "groupId": 1,
+                                "sno": "sno2",
+                                "ctime": "2026-01-01 00:00:00",
+                                "generation": None,
+                                "capability": "unexpected-non-list",
+                            },
+                        ],
+                        "shareBindList": [],
+                    }
+                ],
+            }),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+
+    async with aiohttp.ClientSession() as session:
+        api = VaillantApiClient(session=session)
+        devices = await api.get_device_list()
+
+    assert len(devices) == 2
+    ngb, legacy = devices
+    assert ngb.generation == "ngb"
+    assert ngb.capability == ["soaping_mode", "zcw", "rapid_heating"]
+    assert ngb.has_capability("soaping_mode") is True
+    assert ngb.has_capability("legionella") is False
+    assert legacy.generation == ""
+    assert legacy.capability == []
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_api_get_gas_consumption_statistics(
+    aresponses: ResponsesMockServer, caplog
+) -> None:
+    """Gas consumption statistics support daily/monthly periods and redact device IDs."""
+    import logging
+    from vaillant_plus_cn_api import GAS_STATISTICS_DAILY, GAS_STATISTICS_MONTHLY
+
+    daily_payload = {
+        "unit": "m³",
+        "chartData": {
+            "labels": ["12-29", "12-30"],
+            "totalValues": [3.2, 2.8],
+            "chValues": [2.5, 2.1],
+            "dhwValues": [0.7, 0.7],
+        },
+        "detailData": [{"day": "2026-12-30", "total": 2.8, "ch": 2.1, "dhw": 0.7}],
+    }
+    monthly_payload = {
+        "unit": "m³",
+        "chartData": {"labels": ["2026-12"], "totalValues": [85.4]},
+        "detailData": [{"month": "2026-12", "total": 85.4, "ch": 65.0, "dhw": 20.4}],
+    }
+
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/device/getGasConsumptionStatistics/daily/pk123/secret-did-99",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"code": 200, "data": daily_payload}),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/device/getGasConsumptionStatistics/monthly/pk123/secret-did-99",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"code": 200, "data": monthly_payload}),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/device/getGasConsumptionStatistics/daily/pk123/secret-did-99",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"code": 200, "data": None}),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/device/getGasConsumptionStatistics/daily/pk123/secret-did-99",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"code": 500, "msg": "stats error"}),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+
+    caplog.set_level(logging.DEBUG, logger="vaillant_plus_cn_api")
+    caplog.clear()
+
+    async with aiohttp.ClientSession() as session:
+        api = VaillantApiClient(session=session)
+        assert (
+            await api.get_gas_consumption_statistics(
+                "pk123", "secret-did-99", GAS_STATISTICS_DAILY
+            )
+            == daily_payload
+        )
+        assert (
+            await api.get_gas_consumption_statistics(
+                "pk123", "secret-did-99", GAS_STATISTICS_MONTHLY
+            )
+            == monthly_payload
+        )
+        assert (
+            await api.get_gas_consumption_statistics("pk123", "secret-did-99")
+            == {}
+        )
+        with pytest.raises(RequestError, match="stats error"):
+            await api.get_gas_consumption_statistics("pk123", "secret-did-99")
+        with pytest.raises(ValueError, match="Unsupported gas statistics period"):
+            await api.get_gas_consumption_statistics(
+                "pk123", "secret-did-99", "yearly"
+            )
+
+    api_logs = "\n".join(
+        r.getMessage() for r in caplog.records if r.name == "vaillant_plus_cn_api"
+    )
+    assert "secret-did-99" not in api_logs
+    assert "getGasConsumptionStatistics/daily/pk123/**REDACTED**" in api_logs
+    aresponses.assert_plan_strictly_followed()
+
 
 
 
