@@ -52,8 +52,15 @@ SENSITIVE_KEYS = frozenset(
 )
 
 _SENSITIVE_URL_RE = re.compile(
-    r"(app/(?:device/control|job/getNextExecuteTime"
+    r"(app/(?:device/control|device/getWifiVersion"
+    r"|deviceAlarm/getDeviceAlarmDetail|job/getNextExecuteTime"
     r"|device/getGasConsumptionStatistics/[^/?]+/[^/?]+)/)[^/?]+"
+)
+_SENSITIVE_SCALAR_DATA_URLS = frozenset(
+    {
+        "app/device/ota/status",
+        "app/device/ota/notify",
+    }
 )
 _INVALID_TOKEN_RE = re.compile(r"(Invalid token:\s*)[^\s\"'\}]+")
 
@@ -68,6 +75,19 @@ def redact_data(data: Any) -> Any:
     if isinstance(data, list):
         return [redact_data(item) for item in data]
     return data
+
+
+def redact_request_payload(url: str, payload: Any) -> Any:
+    """Redact sensitive fields in an outbound JSON request payload."""
+    redacted = redact_data(payload)
+    base_url = url.split("?", 1)[0]
+    if (
+        base_url in _SENSITIVE_SCALAR_DATA_URLS
+        and isinstance(redacted, dict)
+        and isinstance(redacted.get("data"), str)
+    ):
+        redacted["data"] = REDACTED
+    return redacted
 
 
 def redact_url(url: str) -> str:

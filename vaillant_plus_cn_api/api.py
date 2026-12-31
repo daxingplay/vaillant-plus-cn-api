@@ -20,7 +20,13 @@ from .const import (
 )
 from .errors import RequestError, InvalidAuthError, InvalidCredentialsError
 from .model import Token, Device
-from .redact import redact_data, redact_text, redact_url, should_redact_logs
+from .redact import (
+    redact_data,
+    redact_request_payload,
+    redact_text,
+    redact_url,
+    should_redact_logs,
+)
 
 DEFAULT_LIMIT = 288
 DEFAULT_TIMEOUT = 20
@@ -102,7 +108,7 @@ class VaillantApiClient:
                 "Request %s %s with payload: %s",
                 method.upper(),
                 log_url,
-                redact_data(kwargs["json"]),
+                redact_request_payload(url, kwargs["json"]),
             )
         else:
             self._logger.debug("Request %s %s", method.upper(), log_url)
@@ -427,5 +433,105 @@ class VaillantApiClient:
         )
         data = self._check_response(
             resp, "Failed to get gas consumption statistics"
+        ).get("data")
+        return data if isinstance(data, dict) else {}
+
+    async def get_all_fault_codes(self) -> Any:
+        """Return the cloud fault code lookup table."""
+        resp = await self._request(
+            "get",
+            f"app/faultCode/getAllFaultCode?appKey={self._application_key}&version=1.0",
+        )
+        data = self._check_response(
+            resp, "Failed to get all fault codes"
+        ).get("data")
+        return data if data is not None else []
+
+    async def get_fault_list(self, group_id: int | str) -> list[dict[str, Any]]:
+        """Return the active/recent fault list for a home group."""
+        resp = await self._request(
+            "get",
+            f"app/deviceAlarm/appFaultList/{group_id}"
+            f"?appKey={self._application_key}&version=1.0",
+        )
+        data = self._check_response(
+            resp, "Failed to get fault list"
+        ).get("data")
+        return data if isinstance(data, list) else []
+
+    async def get_device_alarm_detail(self, device_id: str) -> dict[str, Any]:
+        """Return detailed alarm/fault information for a device."""
+        resp = await self._request(
+            "get",
+            f"app/deviceAlarm/getDeviceAlarmDetail/{device_id}"
+            f"?appKey={self._application_key}&version=1.0",
+        )
+        data = self._check_response(
+            resp, "Failed to get device alarm detail"
+        ).get("data")
+        return data if isinstance(data, dict) else {}
+
+    async def get_wifi_version(self, mac: str) -> dict[str, Any]:
+        """Return the installed Wi-Fi module firmware version for a device MAC."""
+        resp = await self._request(
+            "get",
+            f"app/device/getWifiVersion/{mac}"
+            f"?appKey={self._application_key}&version=1.0",
+        )
+        data = self._check_response(
+            resp, "Failed to get Wi-Fi version"
+        ).get("data")
+        return data if isinstance(data, dict) else {}
+
+    async def get_latest_version(
+        self, product_key: str, sub_product_key: str = ""
+    ) -> dict[str, Any]:
+        """Return the latest available firmware version for a product key."""
+        resp = await self._request(
+            "post",
+            "app/device/version/getVersionByPk",
+            json={
+                "appKey": self._application_key,
+                "data": {
+                    "productKey": product_key,
+                    "subPk": sub_product_key,
+                },
+                "version": "1.0",
+            },
+        )
+        data = self._check_response(
+            resp, "Failed to get latest firmware version"
+        ).get("data")
+        return data if isinstance(data, dict) else {}
+
+    async def get_ota_status(self, device_id: str) -> dict[str, Any]:
+        """Return the OTA upgrade status for a device."""
+        resp = await self._request(
+            "post",
+            "app/device/ota/status",
+            json={
+                "appKey": self._application_key,
+                "data": device_id,
+                "version": "1.0",
+            },
+        )
+        data = self._check_response(
+            resp, "Failed to get device OTA status"
+        ).get("data")
+        return data if isinstance(data, dict) else {}
+
+    async def notify_ota(self, device_id: str) -> dict[str, Any]:
+        """Trigger an OTA firmware upgrade notification for a device."""
+        resp = await self._request(
+            "post",
+            "app/device/ota/notify",
+            json={
+                "appKey": self._application_key,
+                "data": device_id,
+                "version": "1.0",
+            },
+        )
+        data = self._check_response(
+            resp, "Failed to trigger device OTA upgrade"
         ).get("data")
         return data if isinstance(data, dict) else {}

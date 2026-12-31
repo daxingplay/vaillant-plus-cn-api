@@ -1481,5 +1481,213 @@ async def test_api_get_gas_consumption_statistics(
     aresponses.assert_plan_strictly_followed()
 
 
+@pytest.mark.asyncio
+async def test_api_fault_code_and_alarm_endpoints(
+    aresponses: ResponsesMockServer, caplog
+) -> None:
+    """Fault code lookup, fault list, and alarm detail endpoints parse data and redact IDs."""
+    import logging
+
+    fault_codes = [{"faultCode": "F.22", "reason": ["Water pressure too low"]}]
+    fault_list = [{"did": "secret-did-77", "faultCode": "F.22"}]
+    alarm_detail = {
+        "did": "secret-did-77",
+        "faultCode": "F.22",
+        "faultCodeVO": {"reason": ["Dry fire"], "solveMethod": ["Refill water"]},
+    }
+
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/faultCode/getAllFaultCode",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"code": 200, "data": fault_codes}),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/faultCode/getAllFaultCode",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"code": 200, "data": None}),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/deviceAlarm/appFaultList/42",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"code": 200, "data": fault_list}),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/deviceAlarm/appFaultList/42",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"code": 200, "data": None}),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/deviceAlarm/getDeviceAlarmDetail/secret-did-77",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"code": 200, "data": alarm_detail}),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/deviceAlarm/getDeviceAlarmDetail/secret-did-77",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"code": 200, "data": None}),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+
+    caplog.set_level(logging.DEBUG, logger="vaillant_plus_cn_api")
+    caplog.clear()
+
+    async with aiohttp.ClientSession() as session:
+        api = VaillantApiClient(session=session)
+        assert await api.get_all_fault_codes() == fault_codes
+        assert await api.get_all_fault_codes() == []
+        assert await api.get_fault_list(42) == fault_list
+        assert await api.get_fault_list(42) == []
+        assert await api.get_device_alarm_detail("secret-did-77") == alarm_detail
+        assert await api.get_device_alarm_detail("secret-did-77") == {}
+
+    api_logs = "\n".join(
+        r.getMessage() for r in caplog.records if r.name == "vaillant_plus_cn_api"
+    )
+    assert "secret-did-77" not in api_logs
+    assert "getDeviceAlarmDetail/**REDACTED**" in api_logs
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_api_ota_and_firmware_endpoints(
+    aresponses: ResponsesMockServer, caplog
+) -> None:
+    """OTA status, Wi-Fi version, latest version, and notify endpoints work and redact IDs."""
+    import logging
+
+    captured: list[dict] = []
+
+    async def capture_handler(response_data):
+        async def handler(request):
+            captured.append(await request.json())
+            return aresponses.Response(
+                text=json.dumps({"code": 200, "data": response_data}),
+                content_type="application/json",
+                status=200,
+            )
+
+        return handler
+
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/device/getWifiVersion/aabbccddeeff",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"code": 200, "data": {"version": "04020010"}}),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/device/getWifiVersion/aabbccddeeff",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"code": 200, "data": None}),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/device/version/getVersionByPk",
+        "post",
+        await capture_handler({"wifiSoftVersion": "04020012"}),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/device/version/getVersionByPk",
+        "post",
+        await capture_handler(None),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/device/ota/status",
+        "post",
+        await capture_handler(
+            {"status": 1, "softVersion": "04020012", "upgradeText": "Bug fixes"}
+        ),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/device/ota/status",
+        "post",
+        await capture_handler(None),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/device/ota/notify",
+        "post",
+        await capture_handler({"started": True}),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/device/ota/notify",
+        "post",
+        await capture_handler(None),
+    )
+
+    caplog.set_level(logging.DEBUG, logger="vaillant_plus_cn_api")
+    caplog.clear()
+
+    async with aiohttp.ClientSession() as session:
+        api = VaillantApiClient(session=session)
+        assert await api.get_wifi_version("aabbccddeeff") == {"version": "04020010"}
+        assert await api.get_wifi_version("aabbccddeeff") == {}
+        assert await api.get_latest_version("pk1", "subpk1") == {
+            "wifiSoftVersion": "04020012"
+        }
+        assert await api.get_latest_version("pk1") == {}
+        assert await api.get_ota_status("secret-ota-did") == {
+            "status": 1,
+            "softVersion": "04020012",
+            "upgradeText": "Bug fixes",
+        }
+        assert await api.get_ota_status("secret-ota-did") == {}
+        assert await api.notify_ota("secret-ota-did") == {"started": True}
+        assert await api.notify_ota("secret-ota-did") == {}
+
+    assert captured[0]["data"] == {"productKey": "pk1", "subPk": "subpk1"}
+    assert captured[2]["data"] == "secret-ota-did"
+    assert captured[4]["data"] == "secret-ota-did"
+
+    api_logs = "\n".join(
+        r.getMessage() for r in caplog.records if r.name == "vaillant_plus_cn_api"
+    )
+    assert "aabbccddeeff" not in api_logs
+    assert "secret-ota-did" not in api_logs
+    assert "getWifiVersion/**REDACTED**" in api_logs
+    aresponses.assert_plan_strictly_followed()
+
+
 
 
