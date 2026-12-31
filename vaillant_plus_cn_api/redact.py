@@ -52,7 +52,8 @@ SENSITIVE_KEYS = frozenset(
 )
 
 _SENSITIVE_URL_RE = re.compile(
-    r"(app/(?:device/control|job/getNextExecuteTime)/)[^/?]+"
+    r"(app/(?:device/control|job/getNextExecuteTime"
+    r"|device/getGasConsumptionStatistics/[^/?]+/[^/?]+)/)[^/?]+"
 )
 _INVALID_TOKEN_RE = re.compile(r"(Invalid token:\s*)[^\s\"'\}]+")
 

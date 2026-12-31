@@ -13,6 +13,8 @@ from .const import (
     APP_KEY,
     APP_AUTH,
     DEFAULT_USER_AGENT,
+    GAS_STATISTICS_DAILY,
+    GAS_STATISTICS_MONTHLY,
     JOB_STATUS_ACTIVE,
     JOB_TYPE_CH,
 )
@@ -169,11 +171,50 @@ class VaillantApiClient:
             password=password,
             access_token=resp["access_token"],
             uid=resp["user_id"],
+            refresh_token=resp.get("refresh_token") or "",
         )
-        
+
         self.update_token(token)
 
         return token
+
+    async def refresh_token(self, token: Token) -> Token:
+        """Refresh an OAuth session using an existing refresh token.
+
+        Raises:
+            InvalidAuthError: Raised when ``token.refresh_token`` is empty or
+                the cloud rejects the refresh token.
+            RequestError: Raised upon an underlying HTTP error.
+        """
+        if not token.refresh_token:
+            raise InvalidAuthError("No refresh_token available")
+
+        headers = {
+            "Authorization": f"Basic {self._application_auth}",
+        }
+        resp = await self._request(
+            "post",
+            "auth/oauth/token?grant_type=refresh_token",
+            data=FormData({"refresh_token": token.refresh_token}),
+            headers=headers,
+        )
+        if (
+            not isinstance(resp, dict)
+            or resp.get("code") != 200
+            or not resp.get("access_token")
+        ):
+            raise InvalidAuthError("Failed to refresh token")
+
+        new_token = Token(
+            app_id=token.app_id or self._application_key,
+            username=token.username,
+            password=token.password,
+            access_token=resp["access_token"],
+            uid=resp.get("user_id") or token.uid,
+            refresh_token=resp.get("refresh_token") or token.refresh_token,
+        )
+        self.update_token(new_token)
+        return new_token
 
     async def get_device_list(self) -> list[Device]:
         """Get device list."""
@@ -223,6 +264,13 @@ class VaillantApiClient:
                 redact_data(d) if self._redact_logs else d,
             )
 
+        raw_capability = d.get("capability")
+        capability = (
+            [str(item) for item in raw_capability if item is not None]
+            if isinstance(raw_capability, list)
+            else []
+        )
+
         return Device(
             id=d.get("did"),
             mac=d.get("mac"),
@@ -244,6 +292,8 @@ class VaillantApiClient:
             platform=d.get("platform"),
             device_sn=d.get("deviceSn") or "",
             sub_product_key=d.get("subProductKey") or "",
+            generation=d.get("generation") or "",
+            capability=capability,
         )
 
     async def control_device(self, device_id: str, attrs: dict[str, Any]):
@@ -346,3 +396,36 @@ class VaillantApiClient:
         return self._check_response(
             resp, "Failed to get next job execute time"
         ).get("data")
+
+    async def get_gas_consumption_statistics(
+        self,
+        product_key: str,
+        device_id: str,
+        period: str = GAS_STATISTICS_DAILY,
+    ) -> dict[str, Any]:
+        """Return gas consumption statistics (m³) for a device.
+
+        Args:
+            product_key: Device product key.
+            device_id: Device ID (``did``).
+            period: ``GAS_STATISTICS_DAILY`` (``"daily"``) or
+                ``GAS_STATISTICS_MONTHLY`` (``"monthly"``).
+
+        Returns:
+            The ``data`` payload (typically ``unit``, ``chartData``, and
+            ``detailData``), or an empty dict when absent.
+        """
+        if period not in (GAS_STATISTICS_DAILY, GAS_STATISTICS_MONTHLY):
+            raise ValueError(
+                f"Unsupported gas statistics period: {period!r}; "
+                f"expected {GAS_STATISTICS_DAILY!r} or {GAS_STATISTICS_MONTHLY!r}"
+            )
+        resp = await self._request(
+            "get",
+            f"app/device/getGasConsumptionStatistics/{period}/{product_key}/{device_id}"
+            f"?appKey={self._application_key}&version=1.0",
+        )
+        data = self._check_response(
+            resp, "Failed to get gas consumption statistics"
+        ).get("data")
+        return data if isinstance(data, dict) else {}

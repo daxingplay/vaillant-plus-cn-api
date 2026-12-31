@@ -12,6 +12,8 @@ from .errors import (
 )
 from .const import (
   EVT_DEVICE_ATTR_UPDATE,
+  GAS_STATISTICS_DAILY,
+  GAS_STATISTICS_MONTHLY,
   JOB_STATUS_ACTIVE,
   JOB_STATUS_SUSPEND,
   JOB_TYPE_CH,
@@ -32,6 +34,8 @@ __all__ = [
   "InvalidAuthError",
   "InvalidCredentialsError",
   "EVT_DEVICE_ATTR_UPDATE",
+  "GAS_STATISTICS_DAILY",
+  "GAS_STATISTICS_MONTHLY",
   "JOB_STATUS_ACTIVE",
   "JOB_STATUS_SUSPEND",
   "JOB_TYPE_CH",
