@@ -23,9 +23,11 @@ SENSITIVE_KEYS = frozenset(
         "refresh_token",
         "token",
         "uid",
+        "userMobile",
         "user_id",
         "username",
         # Bind list / home / device identifiers
+        "alias",
         "devAlias",
         "devLabel",
         "deviceSn",
@@ -34,6 +36,7 @@ SENSITIVE_KEYS = frozenset(
         "homeName",
         "location",
         "locationId",
+        "location_id",
         "mac",
         "name",
         "roomName",
@@ -53,7 +56,9 @@ SENSITIVE_KEYS = frozenset(
 
 _SENSITIVE_URL_RE = re.compile(
     r"(app/(?:device/control|device/getWifiVersion"
+    r"|device/ebusCheck/[^/?]+"
     r"|deviceAlarm/getDeviceAlarmDetail|job/getNextExecuteTime"
+    r"|job/delete|qweather/outDoorTmp|qweather/outDoorAir"
     r"|device/getGasConsumptionStatistics/[^/?]+/[^/?]+)/)[^/?]+"
 )
 _SENSITIVE_SCALAR_DATA_URLS = frozenset(

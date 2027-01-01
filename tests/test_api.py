@@ -1689,5 +1689,299 @@ async def test_api_ota_and_firmware_endpoints(
     aresponses.assert_plan_strictly_followed()
 
 
+@pytest.mark.asyncio
+async def test_api_device_list_parses_home_location_id(
+    aresponses: ResponsesMockServer,
+) -> None:
+    """Devices inherit locationId from their home entry in getBindList."""
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/device/getBindList",
+        "get",
+        aresponses.Response(
+            text=json.dumps(
+                {
+                    "code": 200,
+                    "data": [
+                        {
+                            "locationId": "101020100",
+                            "allBindList": [
+                                {
+                                    "did": "d1",
+                                    "mac": "m1",
+                                    "productKey": "pk1",
+                                    "productId": 81,
+                                    "productName": "Gateway",
+                                    "verboseName": "WiFiGateway",
+                                    "isOnline": 1,
+                                    "isManger": 1,
+                                    "groupId": 1,
+                                    "sno": "s1",
+                                    "ctime": "2026-01-01",
+                                }
+                            ],
+                            "shareBindList": [],
+                        }
+                    ],
+                }
+            ),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+    async with aiohttp.ClientSession() as session:
+        api = VaillantApiClient(session=session)
+        devices = await api.get_device_list()
+    assert len(devices) == 1
+    assert devices[0].location_id == "101020100"
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_api_schedule_add_and_delete(
+    aresponses: ResponsesMockServer, caplog
+) -> None:
+    """add_job and delete_job send expected payloads and redact deleted job IDs."""
+    import logging
+
+    captured: list[dict] = []
+
+    async def add_handler(request):
+        captured.append(await request.json())
+        return aresponses.Response(
+            text=json.dumps({"code": 200, "data": {"id": 98765}}),
+            content_type="application/json",
+            status=200,
+        )
+
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/job/add",
+        "post",
+        add_handler,
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/job/delete/98765",
+        "delete",
+        aresponses.Response(
+            text=json.dumps({"code": 200, "data": None}),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+
+    caplog.set_level(logging.DEBUG, logger="vaillant_plus_cn_api")
+    caplog.clear()
+
+    job_payload = {"mac": "secret-mac-99", "type": "CH", "time": "07:00"}
+    async with aiohttp.ClientSession() as session:
+        api = VaillantApiClient(session=session)
+        created = await api.add_job(job_payload)
+        await api.delete_job(98765)
+
+    assert created == {"id": 98765}
+    assert captured[0]["data"] == job_payload
+    api_logs = "\n".join(
+        r.getMessage() for r in caplog.records if r.name == "vaillant_plus_cn_api"
+    )
+    assert "secret-mac-99" not in api_logs
+    assert "job/delete/**REDACTED**" in api_logs
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_api_messages_and_maintenance(
+    aresponses: ResponsesMockServer, caplog
+) -> None:
+    """Message count, message list, and maintenance detail endpoints parse cleanly."""
+    import logging
+
+    captured: list[dict] = []
+
+    async def capture_handler(response_data):
+        async def handler(request):
+            captured.append(await request.json())
+            return aresponses.Response(
+                text=json.dumps({"code": 200, "data": response_data}),
+                content_type="application/json",
+                status=200,
+            )
+
+        return handler
+
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/message/count",
+        "post",
+        await capture_handler({"count": 3}),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/message/count",
+        "post",
+        await capture_handler(5),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/message/count",
+        "post",
+        await capture_handler(None),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/message/appMessageList",
+        "post",
+        await capture_handler(
+            {"records": [{"id": 1, "title": "Maintenance due"}]}
+        ),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/message/appMessageList",
+        "post",
+        await capture_handler(None),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/message/messageDetailByMaintenance",
+        "post",
+        await capture_handler({"remainDays": 30}),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/message/messageDetailByMaintenance",
+        "post",
+        await capture_handler(None),
+    )
+
+    caplog.set_level(logging.DEBUG, logger="vaillant_plus_cn_api")
+    caplog.clear()
+
+    async with aiohttp.ClientSession() as session:
+        api = VaillantApiClient(session=session)
+        assert await api.get_unread_message_count() == 3
+        assert await api.get_unread_message_count() == 5
+        assert await api.get_unread_message_count() == 0
+        assert await api.get_message_list(
+            user_mobile="13800138000", page=1, size=10, message_type=2
+        ) == [{"id": 1, "title": "Maintenance due"}]
+        assert await api.get_message_list() == []
+        assert await api.get_maintenance_detail("secret-mac-88", "dp1") == {
+            "remainDays": 30
+        }
+        assert await api.get_maintenance_detail("secret-mac-88") == {}
+
+    assert captured[3]["data"] == {
+        "current": 1,
+        "size": 10,
+        "query": {"userMobile": "13800138000", "type": 2},
+    }
+    assert captured[5]["data"] == {"mac": "secret-mac-88", "dataPoint": "dp1"}
+
+    api_logs = "\n".join(
+        r.getMessage() for r in caplog.records if r.name == "vaillant_plus_cn_api"
+    )
+    assert "13800138000" not in api_logs
+    assert "secret-mac-88" not in api_logs
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_api_ebus_weather_and_alias(
+    aresponses: ResponsesMockServer, caplog
+) -> None:
+    """eBUS check, QWeather temperature/air quality, and device alias endpoints work and redact."""
+    import logging
+
+    captured: list[dict] = []
+
+    async def capture_handler(response_data):
+        async def handler(request):
+            captured.append(await request.json())
+            return aresponses.Response(
+                text=json.dumps({"code": 200, "data": response_data}),
+                content_type="application/json",
+                status=200,
+            )
+
+        return handler
+
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/device/ebusCheck/pk1/secret-mac-77",
+        "post",
+        await capture_handler({"status": "ok"}),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/qweather/outDoorTmp/101020100",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"code": 200, "data": {"temp": "18", "humidity": "55"}}),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/qweather/outDoorTmp/101020100",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"code": 200, "data": None}),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/qweather/outDoorAir/101020100",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"code": 200, "data": 32}),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+    aresponses.add(
+        API_HOST.removeprefix("https://"),
+        "/app/device/updateDeviceAlias",
+        "post",
+        await capture_handler(None),
+    )
+
+    caplog.set_level(logging.DEBUG, logger="vaillant_plus_cn_api")
+    caplog.clear()
+
+    async with aiohttp.ClientSession() as session:
+        api = VaillantApiClient(session=session)
+        assert await api.check_ebus("pk1", "secret-mac-77") == {"status": "ok"}
+        assert await api.get_outdoor_temperature("101020100") == {
+            "temp": "18",
+            "humidity": "55",
+        }
+        assert await api.get_outdoor_temperature("101020100") == {}
+        assert await api.get_outdoor_air_quality("101020100") == 32
+        await api.update_device_alias("pk1", "secret-mac-77", "Living Room Boiler")
+
+    assert captured[1]["data"] == {
+        "alias": "Living Room Boiler",
+        "mac": "secret-mac-77",
+        "productKey": "pk1",
+    }
+
+    api_logs = "\n".join(
+        r.getMessage() for r in caplog.records if r.name == "vaillant_plus_cn_api"
+    )
+    assert "secret-mac-77" not in api_logs
+    assert "101020100" not in api_logs
+    assert "Living Room Boiler" not in api_logs
+    assert "ebusCheck/pk1/**REDACTED**" in api_logs
+    assert "outDoorTmp/**REDACTED**" in api_logs
+    assert "outDoorAir/**REDACTED**" in api_logs
+    aresponses.assert_plan_strictly_followed()
+
+
+
 
 

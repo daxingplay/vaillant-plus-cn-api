@@ -64,6 +64,8 @@ class Device:
     # Capability flags reported by getBindList (e.g. "soaping_mode", "zcw",
     # "rapid_heating", "leaving_mode", "legionella", "ch_timing", "dhw_timing").
     capability: list[str] = field(default_factory=list)
+    # QWeather / home location identifier from the parent home in getBindList.
+    location_id: str = ""
 
     def has_capability(self, capability: str) -> bool:
         """Return True if this device advertises the given capability flag."""
