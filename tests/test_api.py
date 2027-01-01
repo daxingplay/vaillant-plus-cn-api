@@ -17,6 +17,8 @@ async def test_api_session() -> None:
     """
     api = VaillantApiClient()
     assert api._session is not None
+    await api.close()
+    assert api._session.closed is True
 
 @pytest.mark.asyncio
 async def test_api_request_session(aresponses: ResponsesMockServer) -> None:
@@ -1980,6 +1982,213 @@ async def test_api_ebus_weather_and_alias(
     assert "outDoorTmp/**REDACTED**" in api_logs
     assert "outDoorAir/**REDACTED**" in api_logs
     aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_api_400_and_429_raise_request_error_with_retry_after(
+    aresponses: ResponsesMockServer,
+) -> None:
+    """HTTP 400 validation and 429 rate-limit errors raise RequestError, not InvalidAuthError."""
+    host = API_HOST.removeprefix("https://")
+    aresponses.add(
+        host,
+        "/app/device/getBindList",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"code": 400, "msg": "invalid parameter"}),
+            content_type="application/json",
+            status=400,
+        ),
+    )
+    aresponses.add(
+        host,
+        "/app/device/getBindList",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"code": 429, "msg": "too many requests"}),
+            content_type="application/json",
+            headers={"Retry-After": "45"},
+            status=429,
+        ),
+    )
+    aresponses.add(
+        host,
+        "/app/device/getBindList",
+        "get",
+        aresponses.Response(
+            text="rate limited",
+            content_type="text/plain",
+            headers={"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"},
+            status=429,
+        ),
+    )
+    aresponses.add(
+        host,
+        "/app/device/getBindList",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"code": 9006, "msg": "token 过期"}),
+            content_type="application/json",
+            status=429,
+        ),
+    )
+    aresponses.add(
+        host,
+        "/app/device/getBindList",
+        "get",
+        aresponses.Response(
+            text="not found",
+            content_type="text/plain",
+            status=404,
+        ),
+    )
+
+    async with aiohttp.ClientSession() as session:
+        api = VaillantApiClient(session=session)
+
+        with pytest.raises(RequestError) as exc_400:
+            await api.get_device_list()
+        assert not isinstance(exc_400.value, InvalidAuthError)
+        assert exc_400.value.status == 400
+        assert exc_400.value.retry_after is None
+
+        with pytest.raises(RequestError) as exc_429_num:
+            await api.get_device_list()
+        assert not isinstance(exc_429_num.value, InvalidAuthError)
+        assert exc_429_num.value.status == 429
+        assert exc_429_num.value.retry_after == 45.0
+        assert "45" in str(exc_429_num.value)
+
+        with pytest.raises(RequestError) as exc_429_date:
+            await api.get_device_list()
+        assert exc_429_date.value.status == 429
+        assert exc_429_date.value.retry_after == "Wed, 21 Oct 2026 07:28:00 GMT"
+
+        with pytest.raises(RequestError) as exc_429_no_hdr:
+            await api.get_device_list()
+        assert exc_429_no_hdr.value.status == 429
+        assert exc_429_no_hdr.value.retry_after is None
+
+        with pytest.raises(RequestError) as exc_404:
+            await api.get_device_list()
+        assert exc_404.value.status == 404
+
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_api_confirmed_auth_errors_raise_invalid_auth_error(
+    aresponses: ResponsesMockServer,
+) -> None:
+    """HTTP 401, 424, and 4xx responses with confirmed token-expiry payloads raise InvalidAuthError."""
+    host = API_HOST.removeprefix("https://")
+    aresponses.add(
+        host,
+        "/app/device/getBindList",
+        "get",
+        aresponses.Response(text="unauthorized", status=401),
+    )
+    aresponses.add(
+        host,
+        "/app/device/getBindList",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"code": 9006, "msg": "token 过期"}),
+            content_type="application/json",
+            status=424,
+        ),
+    )
+    aresponses.add(
+        host,
+        "/app/device/getBindList",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"code": 9005, "msg": "invalid token"}),
+            content_type="application/json",
+            status=403,
+        ),
+    )
+    aresponses.add(
+        host,
+        "/app/device/getBindList",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"code": 403, "msg": "permission denied"}),
+            content_type="application/json",
+            status=403,
+        ),
+    )
+
+    async with aiohttp.ClientSession() as session:
+        api = VaillantApiClient(session=session)
+
+        with pytest.raises(InvalidAuthError):
+            await api.get_device_list()
+
+        with pytest.raises(InvalidAuthError):
+            await api.get_device_list()
+
+        with pytest.raises(InvalidAuthError):
+            await api.get_device_list()
+
+        with pytest.raises(RequestError) as exc_403:
+            await api.get_device_list()
+        assert exc_403.value.status == 403
+
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_api_session_ownership_and_cleanup(
+    aresponses: ResponsesMockServer,
+) -> None:
+    """Default client closes its owned session idempotently; injected sessions stay open."""
+    # Closing before the first request closes the internally created session idempotently.
+    api_unused = VaillantApiClient()
+    assert api_unused._owns_session is True
+    assert api_unused._session.closed is False
+    await api_unused.close()
+    assert api_unused._session.closed is True
+    await api_unused.close()  # idempotent
+    assert api_unused._session.closed is True
+
+    # Async context manager closes the owned session after requests.
+    host = API_HOST.removeprefix("https://")
+    aresponses.add(
+        host,
+        "/app/device/getBindList",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"code": 200, "data": []}),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+    async with VaillantApiClient() as api_owned:
+        assert await api_owned.get_device_list() == []
+        assert api_owned._session.closed is False
+    assert api_owned._session.closed is True
+
+    # Injected session is never closed by client.close() or async context exit.
+    aresponses.add(
+        host,
+        "/app/device/getBindList",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"code": 200, "data": []}),
+            content_type="application/json",
+            status=200,
+        ),
+    )
+    async with aiohttp.ClientSession() as injected_session:
+        async with VaillantApiClient(session=injected_session) as api_borrowed:
+            assert api_borrowed._owns_session is False
+            assert await api_borrowed.get_device_list() == []
+        await api_borrowed.close()
+        assert injected_session.closed is False
+
+    aresponses.assert_plan_strictly_followed()
+
 
 
 

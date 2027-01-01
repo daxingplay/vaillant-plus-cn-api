@@ -974,3 +974,60 @@ async def test_websocket_full_log_option_disables_redaction(
         assert "MySecretHomeWifi" in caplog.text
         assert "**REDACTED**" not in caplog.text
 
+
+@pytest.mark.asyncio
+async def test_websocket_default_session_cleanup_before_connect(
+    websocket_server: FakeWebsocketServer,
+) -> None:
+    """Default websocket client closes its owned session even before connect, idempotently."""
+    client = VaillantWebsocketClient(
+        token=get_mock_token(),
+        device=get_mock_device(websocket_server),
+        api_host="127.0.0.1",
+        port=websocket_server.port,
+        use_ssl=False,
+    )
+    assert client._owns_session is True
+    assert client._session.closed is False
+
+    await client.close()
+    assert client._session.closed is True
+
+    # Calling close() again is idempotent.
+    await client.close()
+    assert client._session.closed is True
+
+
+@pytest.mark.asyncio
+async def test_websocket_default_session_closed_after_connect_and_injected_kept_open(
+    websocket_server: FakeWebsocketServer,
+) -> None:
+    """Owned session closes with websocket cleanup; injected session stays open."""
+    async def close_on_msg(data: dict[str, Any], ws: web.WebSocketResponse):
+        if data.get("type") == "msg":
+            await ws.close()
+
+    websocket_server.add_handler(close_on_msg)
+
+    async with VaillantWebsocketClient(
+        token=get_mock_token(),
+        device=get_mock_device(websocket_server),
+        api_host="127.0.0.1",
+        port=websocket_server.port,
+        use_ssl=False,
+    ) as owned_client:
+        assert owned_client._owns_session is True
+        await owned_client.connect()
+        assert owned_client._session.closed is False
+
+    assert owned_client._session.closed is True
+
+    # Injected session must remain open after close() and async context exit.
+    async with aiohttp.ClientSession() as injected_session:
+        async with get_client(websocket_server, injected_session) as borrowed_client:
+            assert borrowed_client._owns_session is False
+            await borrowed_client.connect()
+        await borrowed_client.close()
+        assert injected_session.closed is False
+
+

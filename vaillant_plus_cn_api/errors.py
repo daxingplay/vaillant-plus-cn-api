@@ -1,4 +1,7 @@
 """Define package errors."""
+from __future__ import annotations
+
+from typing import Any
 
 
 class VaillantError(Exception):
@@ -10,7 +13,15 @@ class VaillantError(Exception):
 class RequestError(VaillantError):
     """Define an error related to invalid requests."""
 
-    pass
+    def __init__(
+        self,
+        *args: Any,
+        status: int | None = None,
+        retry_after: float | str | None = None,
+    ) -> None:
+        super().__init__(*args)
+        self.status: int | None = status
+        self.retry_after: float | str | None = retry_after
 
 class InvalidTokenError(VaillantError):
     """Define an error related to login issues.

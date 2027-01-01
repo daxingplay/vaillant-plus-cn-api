@@ -1,11 +1,12 @@
 """Define API client to interact with the Vaillant API."""
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any, cast
 
 from aiohttp import ClientSession, ClientTimeout, FormData
-from aiohttp.client_exceptions import ClientError
+from aiohttp.client_exceptions import ClientError, ClientResponseError
 
 from .const import (
     LOGGER,
@@ -30,6 +31,60 @@ from .redact import (
 
 DEFAULT_LIMIT = 288
 DEFAULT_TIMEOUT = 20
+
+# HTTP status codes that unconditionally signal expired or invalid auth.
+# 424 is returned by Vaillant's Spring Cloud gateway when a bearer token expires
+# (for example: `{"code":9006,"msg":"token 过期","data":"Invalid token: ..."}`).
+AUTH_ERROR_HTTP_STATUSES = frozenset({401, 424})
+# Business error codes treated as token expiry / auth failure by the Vaillant app.
+AUTH_ERROR_CODES = frozenset({8151, 9004, 9005, 9006})
+
+
+def _parse_retry_after(value: str | None) -> float | str | None:
+    """Parse an HTTP Retry-After header as non-negative seconds or preserve HTTP-date."""
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    try:
+        seconds = float(stripped)
+    except ValueError:
+        return stripped
+    return max(0.0, seconds)
+
+
+def _extract_retry_after(headers: Any) -> float | str | None:
+    """Extract and parse Retry-After from response headers if supplied."""
+    if not headers:
+        return None
+    raw = headers.get("Retry-After")
+    if raw is None:
+        raw = headers.get("retry-after")
+    return _parse_retry_after(raw)
+
+
+def _is_auth_failure(status: int, content: str) -> bool:
+    """Return True when a 4xx HTTP response represents a confirmed auth failure."""
+    if status == 429:
+        return False
+    if status in AUTH_ERROR_HTTP_STATUSES:
+        return True
+    if not content:
+        return False
+    try:
+        payload = json.loads(content)
+    except ValueError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("code") in AUTH_ERROR_CODES:
+        return True
+    if payload.get("msg") == "token 过期":
+        return True
+    if payload.get("error") == "invalid_token":
+        return True
+    return False
 
 
 class VaillantApiClient:
@@ -61,6 +116,7 @@ class VaillantApiClient:
         self._user_agent: str = user_agent
         self._logger = logger
         self._redact_logs: bool = should_redact_logs(redact_logs)
+        self._owns_session: bool = session is None
         self._session: ClientSession = session or self._new_session()
 
     def _new_session(self) -> ClientSession:
@@ -68,6 +124,23 @@ class VaillantApiClient:
             timeout=ClientTimeout(total=DEFAULT_TIMEOUT),
             raise_for_status=False,
         )
+
+    async def close(self) -> None:
+        """Close the internally created aiohttp ClientSession, if owned."""
+        if (
+            self._owns_session
+            and self._session is not None
+            and not self._session.closed
+        ):
+            await self._session.close()
+
+    async def __aenter__(self) -> VaillantApiClient:
+        """Enter async context manager."""
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        """Exit async context manager and close owned session."""
+        await self.close()
 
     async def _request(
         self, method: str, url: str, **kwargs: Any
@@ -116,17 +189,24 @@ class VaillantApiClient:
         try:
             async with session.request(method, f"{API_HOST}/{url}", **kwargs) as resp:
                 data = {}
-                if 399 < resp.status and 500 > resp.status:
-                    # Example error: Invalid auth. Status: 424. Content: {"code":9006,"msg":"token 过期","data":"Invalid token: xxxx"}
+                if 400 <= resp.status < 500:
                     content = await resp.text()
-                    self._logger.warning(
-                        "Invalid auth. Status: %s. Content: %s",
+                    if _is_auth_failure(resp.status, content):
+                        # Example error: Invalid auth. Status: 424. Content: {"code":9006,"msg":"token 过期","data":"Invalid token: xxxx"}
+                        self._logger.warning(
+                            "Invalid auth. Status: %s. Content: %s",
+                            resp.status,
+                            redact_text(content) if self._redact_logs else content,
+                        )
+                        raise InvalidAuthError
+
+                    self._logger.error(
+                        "Request Error. Status: %s. Content: %s",
                         resp.status,
                         redact_text(content) if self._redact_logs else content,
                     )
-                    raise InvalidAuthError
-                
-                if 200 == resp.status:
+                    resp.raise_for_status()
+                elif 200 == resp.status:
                     data = await resp.json(content_type=None)
                 else:
                     content = await resp.text()
@@ -136,6 +216,16 @@ class VaillantApiClient:
                         redact_text(content) if self._redact_logs else content,
                     )
                     resp.raise_for_status()
+        except ClientResponseError as err:
+            retry_after = _extract_retry_after(err.headers)
+            message = f"Error requesting data from {url}: {err}"
+            if retry_after is not None:
+                message = f"{message} (Retry-After: {retry_after})"
+            raise RequestError(
+                message,
+                status=err.status,
+                retry_after=retry_after,
+            ) from err
         except ClientError as err:
             raise RequestError(f"Error requesting data from {url}: {err}") from err
         finally:
