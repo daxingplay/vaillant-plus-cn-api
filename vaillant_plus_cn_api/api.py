@@ -244,6 +244,7 @@ class VaillantApiClient:
         for home in data:
             if not isinstance(home, dict):
                 continue
+            home_location_id = str(home.get("locationId") or "")
             for key in ("allBindList", "shareBindList"):
                 for entry in home.get(key) or []:
                     device_id = entry.get("did")
@@ -252,11 +253,15 @@ class VaillantApiClient:
                     if device_id is None or device_id in seen:
                         continue
                     seen.add(device_id)
-                    devices.append(self._parse_device(entry))
+                    devices.append(
+                        self._parse_device(entry, location_id=home_location_id)
+                    )
 
         return devices
 
-    def _parse_device(self, d: dict[str, Any]) -> Device:
+    def _parse_device(
+        self, d: dict[str, Any], *, location_id: str = ""
+    ) -> Device:
         """Build a device from one entry of the bind list.
 
         Devices the API has no model information for are returned with
@@ -300,6 +305,7 @@ class VaillantApiClient:
             sub_product_key=d.get("subProductKey") or "",
             generation=d.get("generation") or "",
             capability=capability,
+            location_id=str(d.get("locationId") or location_id or ""),
         )
 
     async def control_device(self, device_id: str, attrs: dict[str, Any]):
@@ -392,6 +398,27 @@ class VaillantApiClient:
             },
         )
         self._check_response(resp, "Failed to update job")
+
+    async def add_job(self, job: dict[str, Any]) -> Any:
+        """Create a new cloud schedule job."""
+        resp = await self._request(
+            "post",
+            "app/job/add",
+            json={
+                "appKey": self._application_key,
+                "data": job,
+                "version": "1.0",
+            },
+        )
+        return self._check_response(resp, "Failed to add job").get("data")
+
+    async def delete_job(self, job_id: int | str) -> None:
+        """Delete a cloud schedule job by ID."""
+        resp = await self._request(
+            "delete",
+            f"app/job/delete/{job_id}?appKey={self._application_key}&version=1.0",
+        )
+        self._check_response(resp, "Failed to delete job")
 
     async def get_next_job_execute_time(self, mac: str) -> Any:
         """Return the next scheduled execution time for a device."""
@@ -535,3 +562,140 @@ class VaillantApiClient:
             resp, "Failed to trigger device OTA upgrade"
         ).get("data")
         return data if isinstance(data, dict) else {}
+
+    async def get_unread_message_count(self) -> int:
+        """Return the unread message count for the logged-in account."""
+        resp = await self._request(
+            "post",
+            "app/message/count",
+            json={
+                "appKey": self._application_key,
+                "version": "1.0",
+            },
+        )
+        data = self._check_response(
+            resp, "Failed to get unread message count"
+        ).get("data")
+        if isinstance(data, dict):
+            count = data.get("count", 0)
+        else:
+            count = data
+        if isinstance(count, bool) or not isinstance(count, int):
+            try:
+                return int(count)
+            except (TypeError, ValueError):
+                return 0
+        return count
+
+    async def get_message_list(
+        self,
+        user_mobile: str = "",
+        page: int = 1,
+        size: int = 20,
+        message_type: int | str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return account notifications and maintenance messages."""
+        query: dict[str, Any] = {}
+        if user_mobile:
+            query["userMobile"] = user_mobile
+        if message_type is not None:
+            query["type"] = message_type
+
+        resp = await self._request(
+            "post",
+            "app/message/appMessageList",
+            json={
+                "appKey": self._application_key,
+                "data": {
+                    "current": page,
+                    "size": size,
+                    "query": query,
+                },
+                "version": "1.0",
+            },
+        )
+        data = self._check_response(resp, "Failed to get message list").get("data")
+        if isinstance(data, dict):
+            for key in ("records", "list"):
+                if isinstance(data.get(key), list):
+                    return [item for item in data[key] if isinstance(item, dict)]
+            return []
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)]
+        return []
+
+    async def get_maintenance_detail(
+        self, mac: str, data_point: str = ""
+    ) -> dict[str, Any]:
+        """Return maintenance message details for a device."""
+        payload: dict[str, Any] = {"mac": mac}
+        if data_point:
+            payload["dataPoint"] = data_point
+
+        resp = await self._request(
+            "post",
+            "app/message/messageDetailByMaintenance",
+            json={
+                "appKey": self._application_key,
+                "data": payload,
+                "version": "1.0",
+            },
+        )
+        data = self._check_response(
+            resp, "Failed to get maintenance detail"
+        ).get("data")
+        return data if isinstance(data, dict) else {}
+
+    async def check_ebus(self, product_key: str, mac: str) -> Any:
+        """Run an eBUS communication diagnostic check for a gateway."""
+        resp = await self._request(
+            "post",
+            f"app/device/ebusCheck/{product_key}/{mac}",
+            json={
+                "appKey": self._application_key,
+                "version": "1.0",
+            },
+        )
+        return self._check_response(resp, "Failed to run eBUS check").get("data")
+
+    async def get_outdoor_temperature(self, location_id: str) -> dict[str, Any]:
+        """Return outdoor temperature and humidity for a QWeather location ID."""
+        resp = await self._request(
+            "get",
+            f"app/qweather/outDoorTmp/{location_id}"
+            f"?appKey={self._application_key}&version=1.0",
+        )
+        data = self._check_response(
+            resp, "Failed to get outdoor temperature"
+        ).get("data")
+        return data if isinstance(data, dict) else {}
+
+    async def get_outdoor_air_quality(self, location_id: str) -> Any:
+        """Return outdoor PM2.5 / air quality data for a QWeather location ID."""
+        resp = await self._request(
+            "get",
+            f"app/qweather/outDoorAir/{location_id}"
+            f"?appKey={self._application_key}&version=1.0",
+        )
+        return self._check_response(
+            resp, "Failed to get outdoor air quality"
+        ).get("data")
+
+    async def update_device_alias(
+        self, product_key: str, mac: str, alias: str
+    ) -> None:
+        """Update the user-visible device alias in the Vaillant cloud."""
+        resp = await self._request(
+            "post",
+            "app/device/updateDeviceAlias",
+            json={
+                "appKey": self._application_key,
+                "data": {
+                    "alias": alias,
+                    "mac": mac,
+                    "productKey": product_key,
+                },
+                "version": "1.0",
+            },
+        )
+        self._check_response(resp, "Failed to update device alias")

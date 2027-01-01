@@ -32,6 +32,7 @@ CONF_PRODUCT_NAME = "product_name"
 CONF_APP_ID = "app_id"
 
 JOB_TYPE_CH = "CH"
+JOB_TYPE_DHW = "DHW"
 JOB_STATUS_ACTIVE = "Active"
 JOB_STATUS_SUSPEND = "Suspend"
 
