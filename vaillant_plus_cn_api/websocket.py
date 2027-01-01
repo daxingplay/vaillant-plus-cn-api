@@ -102,6 +102,7 @@ class VaillantWebsocketClient:  # pylint: disable=too-many-instance-attributes
                 VAILLANT_PLUS_FULL_LOG is set). Set False for full unredacted logs.
         """
 
+        self._owns_session: bool = session is None
         self._session: aiohttp.ClientSession = session or aiohttp.ClientSession()
         self._use_ssl = use_ssl
         self._verify_ssl = verify_ssl
@@ -250,12 +251,31 @@ class VaillantWebsocketClient:  # pylint: disable=too-many-instance-attributes
         while self.state != STATE_STOPPED:
             await self.connect()
 
-    async def close(self):
-        """Close the listening websocket."""
+    async def close(self) -> None:
+        """Close the listening websocket and any internally created session."""
         self._state = STATE_STOPPED
         self._watchdog.cancel()
-        if self._ws_client is not None:
-            await self._ws_client.close()
+        try:
+            if self._ws_client is not None:
+                ws_client = self._ws_client
+                self._ws_client = None
+                if not ws_client.closed:
+                    await ws_client.close()
+        finally:
+            if (
+                self._owns_session
+                and self._session is not None
+                and not self._session.closed
+            ):
+                await self._session.close()
+
+    async def __aenter__(self) -> VaillantWebsocketClient:
+        """Enter async context manager."""
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        """Exit async context manager and close owned resources."""
+        await self.close()
 
     async def ping(self) -> None:
         """Send ping to server."""
