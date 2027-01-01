@@ -2139,6 +2139,119 @@ async def test_api_confirmed_auth_errors_raise_invalid_auth_error(
 
 
 @pytest.mark.asyncio
+async def test_api_refresh_token_invalid_grant_and_non_auth_errors(
+    aresponses: ResponsesMockServer,
+) -> None:
+    """HTTP 400 invalid_grant raises InvalidAuthError during refresh, while 400 validation and 429 stay RequestError."""
+    from vaillant_plus_cn_api.model import Token
+
+    host = API_HOST.removeprefix("https://")
+    aresponses.add(
+        host,
+        "/auth/oauth/token",
+        "post",
+        aresponses.Response(
+            text=json.dumps({"error": "invalid_grant", "error_description": "Invalid refresh token"}),
+            content_type="application/json",
+            status=400,
+        ),
+    )
+    aresponses.add(
+        host,
+        "/auth/oauth/token",
+        "post",
+        aresponses.Response(
+            text=json.dumps({"error": "invalid_request", "msg": "bad parameter"}),
+            content_type="application/json",
+            status=400,
+        ),
+    )
+    aresponses.add(
+        host,
+        "/auth/oauth/token",
+        "post",
+        aresponses.Response(
+            text=json.dumps({"error": "invalid_grant"}),
+            content_type="application/json",
+            headers={"Retry-After": "15"},
+            status=429,
+        ),
+    )
+    aresponses.add(
+        host,
+        "/app/device/getBindList",
+        "get",
+        aresponses.Response(
+            text=json.dumps({"error": "invalid_grant"}),
+            content_type="application/json",
+            status=400,
+        ),
+    )
+
+    token = Token(
+        app_id="1",
+        username="u",
+        password="p",
+        access_token="at",
+        uid="uid",
+        refresh_token="expired-rt",
+    )
+    async with aiohttp.ClientSession() as session:
+        api = VaillantApiClient(session=session)
+
+        with pytest.raises(InvalidAuthError):
+            await api.refresh_token(token)
+
+        with pytest.raises(RequestError) as exc_400:
+            await api.refresh_token(token)
+        assert not isinstance(exc_400.value, InvalidAuthError)
+        assert exc_400.value.status == 400
+
+        with pytest.raises(RequestError) as exc_429:
+            await api.refresh_token(token)
+        assert not isinstance(exc_429.value, InvalidAuthError)
+        assert exc_429.value.status == 429
+        assert exc_429.value.retry_after == 15.0
+
+        # Non-refresh endpoints keep HTTP 400 invalid_grant as RequestError.
+        with pytest.raises(RequestError) as exc_other_400:
+            await api.get_device_list()
+        assert not isinstance(exc_other_400.value, InvalidAuthError)
+        assert exc_other_400.value.status == 400
+
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_api_malformed_error_codes_fall_through_to_request_error(
+    aresponses: ResponsesMockServer,
+) -> None:
+    """Unhashable list/dict code values in 4xx payloads do not raise TypeError."""
+    host = API_HOST.removeprefix("https://")
+    for payload in ({"code": []}, {"code": {"nested": 9006}}, {"code": True}):
+        aresponses.add(
+            host,
+            "/app/device/getBindList",
+            "get",
+            aresponses.Response(
+                text=json.dumps(payload),
+                content_type="application/json",
+                status=400,
+            ),
+        )
+
+    async with aiohttp.ClientSession() as session:
+        api = VaillantApiClient(session=session)
+        for _ in range(3):
+            with pytest.raises(RequestError) as exc_info:
+                await api.get_device_list()
+            assert not isinstance(exc_info.value, InvalidAuthError)
+            assert exc_info.value.status == 400
+
+    aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
 async def test_api_session_ownership_and_cleanup(
     aresponses: ResponsesMockServer,
 ) -> None:

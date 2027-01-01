@@ -64,7 +64,9 @@ def _extract_retry_after(headers: Any) -> float | str | None:
     return _parse_retry_after(raw)
 
 
-def _is_auth_failure(status: int, content: str) -> bool:
+def _is_auth_failure(
+    status: int, content: str, *, treat_invalid_grant_as_auth: bool = False
+) -> bool:
     """Return True when a 4xx HTTP response represents a confirmed auth failure."""
     if status == 429:
         return False
@@ -78,11 +80,15 @@ def _is_auth_failure(status: int, content: str) -> bool:
         return False
     if not isinstance(payload, dict):
         return False
-    if payload.get("code") in AUTH_ERROR_CODES:
+    code = payload.get("code")
+    if isinstance(code, int) and not isinstance(code, bool) and code in AUTH_ERROR_CODES:
         return True
     if payload.get("msg") == "token 过期":
         return True
-    if payload.get("error") == "invalid_token":
+    error = payload.get("error")
+    if error == "invalid_token":
+        return True
+    if treat_invalid_grant_as_auth and error == "invalid_grant":
         return True
     return False
 
@@ -143,7 +149,12 @@ class VaillantApiClient:
         await self.close()
 
     async def _request(
-        self, method: str, url: str, **kwargs: Any
+        self,
+        method: str,
+        url: str,
+        *,
+        treat_invalid_grant_as_auth: bool = False,
+        **kwargs: Any,
     ) -> dict[str, Any]:
         """Make a request against the API.
 
@@ -191,7 +202,11 @@ class VaillantApiClient:
                 data = {}
                 if 400 <= resp.status < 500:
                     content = await resp.text()
-                    if _is_auth_failure(resp.status, content):
+                    if _is_auth_failure(
+                        resp.status,
+                        content,
+                        treat_invalid_grant_as_auth=treat_invalid_grant_as_auth,
+                    ):
                         # Example error: Invalid auth. Status: 424. Content: {"code":9006,"msg":"token 过期","data":"Invalid token: xxxx"}
                         self._logger.warning(
                             "Invalid auth. Status: %s. Content: %s",
@@ -293,6 +308,7 @@ class VaillantApiClient:
             "auth/oauth/token?grant_type=refresh_token",
             data=FormData({"refresh_token": token.refresh_token}),
             headers=headers,
+            treat_invalid_grant_as_auth=True,
         )
         if (
             not isinstance(resp, dict)
